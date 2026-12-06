@@ -279,6 +279,7 @@ export default {
 };
 
 async function websocketHandler(request) {
+  const prxLocal = prxIP; // salin sekarang: prxIP global bisa berubah oleh koneksi lain
   const webSocketPair = new WebSocketPair();
   const [client, webSocket] = Object.values(webSocketPair);
 
@@ -372,7 +373,8 @@ async function websocketHandler(request) {
             protocolHeader.rawClientData,
             webSocket,
             protocolHeader.version,
-            log
+            log,
+            prxLocal
           );
         },
         close() {
@@ -414,6 +416,40 @@ async function protocolSniffer(buffer) {
   return "ss"; // default
 }
 
+// Domain yang harus keluar lewat proxy IP (bukan IP Cloudflare Worker): YouTube memblokir IP Worker
+// ("Sign in to confirm you're not a bot") dan URL googlevideo terikat ke IP, jadi seluruh sesi harus
+// memakai satu IP keluar yang sama.
+const PRX_FIRST_HOSTS = ["youtube.com", "youtu.be", "googlevideo.com", "youtube-nocookie.com", "youtubei.googleapis.com"];
+
+function isPrxFirstHost(sni) {
+  return !!sni && PRX_FIRST_HOSTS.some((h) => sni === h || sni.endsWith("." + h));
+}
+
+// Ambil SNI dari TLS ClientHello (paket pertama dari klien). Kosong jika bukan TLS.
+function sniffSNI(buf) {
+  try {
+    const b = new Uint8Array(buf);
+    if (b.length < 45 || b[0] !== 0x16 || b[5] !== 0x01) return "";
+    let p = 43;
+    p += 1 + b[p];
+    p += 2 + ((b[p] << 8) | b[p + 1]);
+    p += 1 + b[p];
+    const end = Math.min(b.length, p + 2 + ((b[p] << 8) | b[p + 1]));
+    p += 2;
+    while (p + 4 <= end) {
+      const type = (b[p] << 8) | b[p + 1];
+      const len = (b[p + 2] << 8) | b[p + 3];
+      p += 4;
+      if (type === 0) {
+        const nameLen = (b[p + 3] << 8) | b[p + 4];
+        return new TextDecoder().decode(b.subarray(p + 5, p + 5 + nameLen)).toLowerCase();
+      }
+      p += len;
+    }
+  } catch (e) {}
+  return "";
+}
+
 async function handleTCPOutBound(
   remoteSocket,
   addressRemote,
@@ -421,8 +457,11 @@ async function handleTCPOutBound(
   rawClientData,
   webSocket,
   responseHeader,
-  log
+  log,
+  prx = prxIP
 ) {
+  const prxHost = (prx || "").split(/[:=-]/)[0];
+  const prxPort = (prx || "").split(/[:=-]/)[1];
   async function connectAndWrite(address, port) {
     const tcpSocket = connect({
       hostname: address,
@@ -438,10 +477,7 @@ async function handleTCPOutBound(
   }
 
   async function retry() {
-    const tcpSocket = await connectAndWrite(
-      prxIP.split(/[:=-]/)[0] || addressRemote,
-      prxIP.split(/[:=-]/)[1] || portRemote
-    );
+    const tcpSocket = await connectAndWrite(prxHost || addressRemote, prxPort || portRemote);
     tcpSocket.closed
       .catch((error) => {
         console.log("retry tcpSocket closed error", error);
@@ -450,6 +486,30 @@ async function handleTCPOutBound(
         safeCloseWebSocket(webSocket);
       });
     remoteSocketToWS(tcpSocket, webSocket, responseHeader, null, log);
+  }
+
+  // YouTube/googlevideo: proxy IP dulu (IP keluar bersih & konsisten), jatuh ke koneksi langsung
+  // kalau proxy tidak menjawab dalam 5 detik atau gagal.
+  if (prxHost && isPrxFirstHost(sniffSNI(rawClientData))) {
+    try {
+      const viaPrx = await connectAndWrite(prxHost, prxPort || portRemote);
+      remoteSocketToWS(
+        viaPrx,
+        webSocket,
+        responseHeader,
+        async () => {
+          log("proxy-first gagal, fallback langsung");
+          const direct = await connectAndWrite(addressRemote, portRemote);
+          direct.closed.catch(() => {}).finally(() => safeCloseWebSocket(webSocket));
+          remoteSocketToWS(direct, webSocket, responseHeader, null, log);
+        },
+        log,
+        5000
+      );
+      return;
+    } catch (e) {
+      log("proxy-first error, langsung: " + e);
+    }
   }
 
   const tcpSocket = await connectAndWrite(addressRemote, portRemote);
@@ -744,15 +804,26 @@ function readHorseHeader(buffer) {
   };
 }
 
-async function remoteSocketToWS(remoteSocket, webSocket, responseHeader, retry, log) {
+async function remoteSocketToWS(remoteSocket, webSocket, responseHeader, retry, log, waitMs = 0) {
   let header = responseHeader;
   let hasIncomingData = false;
+  // Kalau tidak ada data dalam waitMs, tutup socket supaya jalur cadangan (retry) berjalan.
+  const timer = waitMs
+    ? setTimeout(() => {
+        if (!hasIncomingData) {
+          try {
+            remoteSocket.close();
+          } catch (e) {}
+        }
+      }, waitMs)
+    : null;
   await remoteSocket.readable
     .pipeTo(
       new WritableStream({
         start() {},
         async write(chunk, controller) {
           hasIncomingData = true;
+          if (timer) clearTimeout(timer);
           if (webSocket.readyState !== WS_READY_STATE_OPEN) {
             controller.error("webSocket.readyState is not open, maybe close");
           }
