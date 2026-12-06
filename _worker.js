@@ -416,10 +416,10 @@ async function protocolSniffer(buffer) {
   return "ss"; // default
 }
 
-// Domain yang harus keluar lewat proxy IP (bukan IP Cloudflare Worker): YouTube memblokir IP Worker
-// ("Sign in to confirm you're not a bot") dan URL googlevideo terikat ke IP, jadi seluruh sesi harus
-// memakai satu IP keluar yang sama.
-const PRX_FIRST_HOSTS = ["youtube.com", "youtu.be", "googlevideo.com", "youtube-nocookie.com", "youtubei.googleapis.com"];
+// NONAKTIF (kosong). Proxy IP di proxyList.txt hanya diuji untuk situs Cloudflare, bukan untuk
+// meneruskan YouTube: dicoba untuk YouTube hasilnya TLS handshake gagal. Isi daftar ini hanya jika
+// kamu punya proxy IP yang terbukti bisa meneruskan trafik umum (SNI passthrough).
+const PRX_FIRST_HOSTS = [];
 
 function isPrxFirstHost(sni) {
   return !!sni && PRX_FIRST_HOSTS.some((h) => sni === h || sni.endsWith("." + h));
